@@ -1,0 +1,21 @@
+# Binaries
+cloud-printing
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Test files
+test*.pdf
+test*.json
+
+# Go
+*.test
+*.out
+go.work
+
+# PDFs (generated)
+*.pdf
+
+# Temporary directories
+tmp/
