@@ -108,8 +108,17 @@ func printHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Create a temporary directory for images and compilation
+	tmpDir, err := os.MkdirTemp("", "birthday-card-*")
+	if err != nil {
+		log.Printf("Failed to create temp dir: %v", err)
+		http.Error(w, fmt.Sprintf("Failed to create temp dir: %v", err), http.StatusInternalServerError)
+		return
+	}
+	defer os.RemoveAll(tmpDir)
+
 	// Generate the Typst template for all cards
-	typstContent, err := generateBatchTypstTemplate(&req)
+	typstContent, err := generateBatchTypstTemplate(&req, tmpDir)
 	if err != nil {
 		log.Printf("Template generation error: %v", err)
 		http.Error(w, fmt.Sprintf("Failed to generate template: %v", err), http.StatusInternalServerError)
@@ -117,7 +126,7 @@ func printHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Compile to PDF
-	pdfData, err := compileToPDF(typstContent)
+	pdfData, err := compileToPDF(typstContent, tmpDir)
 	if err != nil {
 		log.Printf("PDF compilation error: %v", err)
 		http.Error(w, fmt.Sprintf("Failed to compile PDF: %v", err), http.StatusInternalServerError)
@@ -159,7 +168,7 @@ func validatePrintRequest(req *PrintRequest) error {
 }
 
 // generateBatchTypstTemplate creates the Typst template for all cards in the batch
-func generateBatchTypstTemplate(req *PrintRequest) (string, error) {
+func generateBatchTypstTemplate(req *PrintRequest, tmpDir string) (string, error) {
 	// Read the base template (functions only, no examples)
 	templatePath := "templates/birthday_card_base.typ"
 	baseTemplate, err := os.ReadFile(templatePath)
@@ -173,10 +182,42 @@ func generateBatchTypstTemplate(req *PrintRequest) (string, error) {
 
 	// Generate a card for each note
 	for i, card := range req.Cards {
-		// Count images (max 5)
-		imageCount := len(card.Images)
-		if imageCount > 5 {
-			imageCount = 5
+		// Fetch images and save to temp directory
+		imagePaths := []string{}
+		for imgIdx, imageData := range card.Images {
+			if imgIdx >= 5 {
+				break // Max 5 images
+			}
+
+			log.Printf("Fetching image %d for card %d: %s", imgIdx+1, i+1, imageData.Source)
+
+			imageBytes, err := fetchImage(imageData)
+			if err != nil {
+				log.Printf("Warning: Failed to fetch image %d for card %d: %v", imgIdx+1, i+1, err)
+				continue // Skip this image but continue with others
+			}
+
+			// Determine file extension from mime type or URL
+			ext := ".jpg"
+			if imageData.MimeType != "" {
+				if strings.Contains(imageData.MimeType, "png") {
+					ext = ".png"
+				} else if strings.Contains(imageData.MimeType, "gif") {
+					ext = ".gif"
+				} else if strings.Contains(imageData.MimeType, "webp") {
+					ext = ".webp"
+				}
+			}
+
+			// Save image to temp directory
+			imagePath := filepath.Join(tmpDir, fmt.Sprintf("card_%d_image_%d%s", i, imgIdx, ext))
+			if err := os.WriteFile(imagePath, imageBytes, 0644); err != nil {
+				log.Printf("Warning: Failed to save image %d for card %d: %v", imgIdx+1, i+1, err)
+				continue
+			}
+
+			imagePaths = append(imagePaths, imagePath)
+			log.Printf("Successfully saved image %d for card %d: %s (%d bytes)", imgIdx+1, i+1, imagePath, len(imageBytes))
 		}
 
 		// Convert markdown to Typst markup
@@ -187,16 +228,28 @@ func generateBatchTypstTemplate(req *PrintRequest) (string, error) {
 			builder.WriteString("\n#pagebreak()\n\n")
 		}
 
-		// Generate card
-		// TODO: Handle actual image injection once we implement image fetching
+		// Generate card with actual images
+		// Build image paths array for Typst
+		imagePathsTypst := "none"
+		if len(imagePaths) > 0 {
+			var pathsList []string
+			for _, imgPath := range imagePaths {
+				// Use just the filename since we're in the same directory
+				filename := filepath.Base(imgPath)
+				pathsList = append(pathsList, fmt.Sprintf(`"%s"`, filename))
+			}
+			imagePathsTypst = fmt.Sprintf("(%s,)", strings.Join(pathsList, ", "))
+		}
+
 		builder.WriteString(fmt.Sprintf(`#birthday_card(
   name: "%s",
   photo_count: %d,
   message: [
 %s
-  ]
+  ],
+  image_paths: %s
 )
-`, escapeTypstString(card.Note.Name), imageCount, message))
+`, escapeTypstString(card.Note.Name), len(imagePaths), message, imagePathsTypst))
 	}
 
 	return builder.String(), nil
@@ -258,24 +311,19 @@ func escapeTypstString(s string) string {
 }
 
 // compileToPDF compiles Typst content to PDF using the Typst CLI
-func compileToPDF(typstContent string) ([]byte, error) {
-	// Create a temporary directory for compilation
-	tmpDir, err := os.MkdirTemp("", "birthday-card-*")
-	if err != nil {
-		return nil, fmt.Errorf("failed to create temp dir: %w", err)
-	}
-	defer os.RemoveAll(tmpDir)
-
+func compileToPDF(typstContent string, tmpDir string) ([]byte, error) {
 	// Write Typst content to temp file
 	typstFile := filepath.Join(tmpDir, "card.typ")
 	if err := os.WriteFile(typstFile, []byte(typstContent), 0644); err != nil {
 		return nil, fmt.Errorf("failed to write typst file: %w", err)
 	}
 
-	// Compile with Typst
+	// Compile with Typst (working directory is tmpDir so images can be found)
 	pdfFile := filepath.Join(tmpDir, "card.pdf")
 	cmd := exec.Command("typst", "compile", typstFile, pdfFile)
-	if output, err := cmd.CombinedOutput(); err != nil {
+	cmd.Dir = tmpDir // Set working directory so relative image paths work
+	output, err := cmd.CombinedOutput()
+	if err != nil {
 		return nil, fmt.Errorf("typst compilation failed: %w, output: %s", err, string(output))
 	}
 
