@@ -3,33 +3,58 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
-// CardRequest represents the incoming request for birthday card generation
-type CardRequest struct {
-	Name       string   `json:"name"`
-	PhotoCount int      `json:"photo_count"`
-	Message    string   `json:"message,omitempty"`
-	Photos     []string `json:"photos,omitempty"` // Base64 encoded images or URLs (future)
+// PrintRequest represents the incoming batch print request from the webapp
+type PrintRequest struct {
+	Cards    []CloudPrintCardData `json:"cards"`
+	Metadata CloudPrintMetadata   `json:"metadata"`
 }
 
-// CardResponse represents the response containing the generated PDF
-type CardResponse struct {
-	Success bool   `json:"success"`
-	Message string `json:"message,omitempty"`
-	Error   string `json:"error,omitempty"`
+// CloudPrintCardData represents a single card's data
+type CloudPrintCardData struct {
+	Note struct {
+		ID        string   `json:"id"`
+		Name      string   `json:"name"`
+		Message   string   `json:"message"`
+		Timestamp int64    `json:"timestamp"`
+		Images    []string `json:"images"`
+	} `json:"note"`
+	Images          []ImageData `json:"images"`
+	FormattedDate   string      `json:"formattedDate"`
+	RenderedContent string      `json:"renderedContent,omitempty"`
+}
+
+// ImageData represents image information
+type ImageData struct {
+	Source      string `json:"source"`
+	Type        string `json:"type"` // "url" or "base64"
+	OriginalURL string `json:"originalUrl,omitempty"`
+	MimeType    string `json:"mimeType,omitempty"`
+}
+
+// CloudPrintMetadata represents request metadata
+type CloudPrintMetadata struct {
+	RequestID   string `json:"requestId"`
+	RequestedBy string `json:"requestedBy,omitempty"`
+	RequestedAt int64  `json:"requestedAt"`
+	TotalCards  int    `json:"totalCards"`
+	Environment string `json:"environment"`
+	AppVersion  string `json:"appVersion,omitempty"`
 }
 
 func main() {
 	// Setup HTTP routes
 	http.HandleFunc("/health", healthHandler)
-	http.HandleFunc("/generate", generateCardHandler)
+	http.HandleFunc("/api/print", printHandler)
 
 	// Start server
 	port := os.Getenv("PORT")
@@ -57,61 +82,84 @@ func healthHandler(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// generateCardHandler handles birthday card generation requests
-func generateCardHandler(w http.ResponseWriter, r *http.Request) {
+// printHandler handles batch print requests from the webapp
+func printHandler(w http.ResponseWriter, r *http.Request) {
+	startTime := time.Now()
+
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
 	// Parse request body
-	var req CardRequest
+	var req PrintRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		respondError(w, fmt.Sprintf("Invalid request body: %v", err), http.StatusBadRequest)
+		log.Printf("Error parsing request: %v", err)
+		http.Error(w, fmt.Sprintf("Invalid request body: %v", err), http.StatusBadRequest)
 		return
 	}
 
-	log.Printf("Received request: name=%s, photo_count=%d, message_len=%d", req.Name, req.PhotoCount, len(req.Message))
+	log.Printf("Received print request: requestId=%s, totalCards=%d", req.Metadata.RequestID, req.Metadata.TotalCards)
 
 	// Validate request
-	if err := validateRequest(&req); err != nil {
-		respondError(w, err.Error(), http.StatusBadRequest)
+	if err := validatePrintRequest(&req); err != nil {
+		log.Printf("Validation error: %v", err)
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 
-	// Generate the Typst template
-	typstContent, err := generateTypstTemplate(&req)
+	// Generate the Typst template for all cards
+	typstContent, err := generateBatchTypstTemplate(&req)
 	if err != nil {
-		respondError(w, fmt.Sprintf("Failed to generate template: %v", err), http.StatusInternalServerError)
+		log.Printf("Template generation error: %v", err)
+		http.Error(w, fmt.Sprintf("Failed to generate template: %v", err), http.StatusInternalServerError)
 		return
 	}
 
 	// Compile to PDF
 	pdfData, err := compileToPDF(typstContent)
 	if err != nil {
-		respondError(w, fmt.Sprintf("Failed to compile PDF: %v", err), http.StatusInternalServerError)
+		log.Printf("PDF compilation error: %v", err)
+		http.Error(w, fmt.Sprintf("Failed to compile PDF: %v", err), http.StatusInternalServerError)
 		return
 	}
 
-	// Return PDF
+	processingTime := time.Since(startTime).Milliseconds()
+	log.Printf("Successfully generated PDF: requestId=%s, cards=%d, size=%d bytes, time=%d ms",
+		req.Metadata.RequestID, len(req.Cards), len(pdfData), processingTime)
+
+	// Return PDF directly
+	filename := fmt.Sprintf("birthday-cards-%s.pdf", req.Metadata.RequestID)
 	w.Header().Set("Content-Type", "application/pdf")
-	w.Header().Set("Content-Disposition", "attachment; filename=birthday_card.pdf")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%s", filename))
+	w.Header().Set("X-Processing-Time-Ms", fmt.Sprintf("%d", processingTime))
 	w.Write(pdfData)
 }
 
-// validateRequest validates the incoming card request
-func validateRequest(req *CardRequest) error {
-	if req.Name == "" {
-		return fmt.Errorf("name is required")
+// validatePrintRequest validates the incoming print request
+func validatePrintRequest(req *PrintRequest) error {
+	if req.Metadata.RequestID == "" {
+		return fmt.Errorf("metadata.requestId is required")
 	}
-	if req.PhotoCount < 0 || req.PhotoCount > 5 {
-		return fmt.Errorf("photo_count must be between 0 and 5")
+	if len(req.Cards) == 0 {
+		return fmt.Errorf("at least one card is required")
+	}
+	for i, card := range req.Cards {
+		if card.Note.Name == "" {
+			return fmt.Errorf("card %d: note.name is required", i)
+		}
+		if card.Note.Message == "" {
+			return fmt.Errorf("card %d: note.message is required", i)
+		}
+		if len(card.Images) > 5 {
+			return fmt.Errorf("card %d: maximum 5 images allowed", i)
+		}
 	}
 	return nil
 }
 
-// generateTypstTemplate creates the Typst template content from the request
-func generateTypstTemplate(req *CardRequest) (string, error) {
+// generateBatchTypstTemplate creates the Typst template for all cards in the batch
+func generateBatchTypstTemplate(req *PrintRequest) (string, error) {
 	// Read the base template (functions only, no examples)
 	templatePath := "templates/birthday_card_base.typ"
 	baseTemplate, err := os.ReadFile(templatePath)
@@ -119,33 +167,94 @@ func generateTypstTemplate(req *CardRequest) (string, error) {
 		return "", fmt.Errorf("failed to read template: %w", err)
 	}
 
-	// For now, we'll create a simple wrapper that calls the template function
-	// In the future, we'll handle photo injection here
-	message := req.Message
-	if message == "" {
-		message = "Wishing you a day filled with joy and laughter!"
-	}
+	var builder strings.Builder
+	builder.Write(baseTemplate)
+	builder.WriteString("\n\n// Generated cards\n")
 
-	// Create the template call
-	// Note: We need to escape the message properly for Typst
-	template := fmt.Sprintf(`%s
+	// Generate a card for each note
+	for i, card := range req.Cards {
+		// Count images (max 5)
+		imageCount := len(card.Images)
+		if imageCount > 5 {
+			imageCount = 5
+		}
 
-// Generated card
-#birthday_card(
+		// Convert markdown to Typst markup
+		message := markdownToTypst(card.Note.Message)
+
+		// Add page break between cards (except for first card)
+		if i > 0 {
+			builder.WriteString("\n#pagebreak()\n\n")
+		}
+
+		// Generate card
+		// TODO: Handle actual image injection once we implement image fetching
+		builder.WriteString(fmt.Sprintf(`#birthday_card(
   name: "%s",
   photo_count: %d,
-  message: [%s]
+  message: [
+%s
+  ]
 )
-`, baseTemplate, escapeName(req.Name), req.PhotoCount, message)
+`, escapeTypstString(card.Note.Name), imageCount, message))
+	}
 
-	return template, nil
+	return builder.String(), nil
 }
 
-// escapeName escapes special characters in the name for Typst
-func escapeName(name string) string {
-	// Basic escaping - may need to expand this
-	// For now, just escape quotes
-	return name
+// fetchImage downloads an image from a URL and returns the data
+func fetchImage(imageData ImageData) ([]byte, error) {
+	if imageData.Type == "url" {
+		// Fetch image from URL
+		resp, err := http.Get(imageData.Source)
+		if err != nil {
+			return nil, fmt.Errorf("failed to fetch image: %w", err)
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("failed to fetch image: status %d", resp.StatusCode)
+		}
+
+		data, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read image data: %w", err)
+		}
+
+		return data, nil
+	}
+
+	// TODO: Handle base64 images
+	return nil, fmt.Errorf("unsupported image type: %s", imageData.Type)
+}
+
+// markdownToTypst converts markdown text to Typst markup
+func markdownToTypst(markdown string) string {
+	text := markdown
+
+	// Convert markdown headers to Typst headers
+	text = strings.ReplaceAll(text, "### ", "=== ")
+	text = strings.ReplaceAll(text, "## ", "== ")
+	text = strings.ReplaceAll(text, "# ", "= ")
+
+	// Convert bold: **text** or __text__ to Typst *text*
+	// Note: This is a simple regex-free approach
+	text = strings.ReplaceAll(text, "**", "*")
+	text = strings.ReplaceAll(text, "__", "*")
+
+	// Italic in markdown (_text_) is already compatible with Typst (_text_)
+
+	// Lists in markdown (- item) are compatible with Typst
+	// Typst uses - for unordered lists, same as markdown
+
+	return text
+}
+
+// escapeTypstString escapes special characters for Typst strings
+func escapeTypstString(s string) string {
+	// Escape quotes in strings (used for name parameter)
+	s = strings.ReplaceAll(s, `"`, `\"`)
+	return s
 }
 
 // compileToPDF compiles Typst content to PDF using the Typst CLI
@@ -179,12 +288,3 @@ func compileToPDF(typstContent string) ([]byte, error) {
 	return pdfData, nil
 }
 
-// respondError sends a JSON error response
-func respondError(w http.ResponseWriter, message string, statusCode int) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(statusCode)
-	json.NewEncoder(w).Encode(CardResponse{
-		Success: false,
-		Error:   message,
-	})
-}
