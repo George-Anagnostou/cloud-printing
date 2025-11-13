@@ -1,6 +1,10 @@
 package main
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -9,8 +13,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/joho/godotenv"
 )
 
 // PrintRequest represents the incoming batch print request from the webapp
@@ -52,9 +59,30 @@ type CloudPrintMetadata struct {
 }
 
 func main() {
-	// Setup HTTP routes
+	// Load .env file if it exists (silently ignore if not found)
+	if err := godotenv.Load(); err != nil {
+		log.Println("No .env file found, using environment variables")
+	} else {
+		log.Println("Loaded configuration from .env file")
+	}
+
+	// Verify security configuration
+	apiKey := os.Getenv("API_KEY")
+	apiSecret := os.Getenv("API_SECRET")
+
+	if apiKey == "" {
+		log.Fatal("API_KEY environment variable is required for security")
+	}
+
+	if apiSecret != "" {
+		log.Println("HMAC request signing is enabled")
+	} else {
+		log.Println("WARNING: API_SECRET not set - HMAC signing disabled (basic API key auth only)")
+	}
+
+	// Setup HTTP routes with authentication middleware
 	http.HandleFunc("/health", healthHandler)
-	http.HandleFunc("/api/print", printHandler)
+	http.HandleFunc("/api/print", authMiddleware(printHandler))
 
 	// Start server
 	port := os.Getenv("PORT")
@@ -66,6 +94,88 @@ func main() {
 	if err := http.ListenAndServe(":"+port, nil); err != nil {
 		log.Fatalf("Failed to start server: %v", err)
 	}
+}
+
+// authMiddleware validates API key and optionally HMAC signature
+func authMiddleware(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		apiKey := os.Getenv("API_KEY")
+		apiSecret := os.Getenv("API_SECRET")
+
+		// Check API key in header
+		providedKey := r.Header.Get("X-API-Key")
+		if providedKey == "" {
+			log.Printf("Authentication failed: Missing X-API-Key header from %s", r.RemoteAddr)
+			http.Error(w, "Unauthorized: Missing API key", http.StatusUnauthorized)
+			return
+		}
+
+		// Constant-time comparison to prevent timing attacks
+		if subtle.ConstantTimeCompare([]byte(providedKey), []byte(apiKey)) != 1 {
+			log.Printf("Authentication failed: Invalid API key from %s", r.RemoteAddr)
+			http.Error(w, "Unauthorized: Invalid API key", http.StatusUnauthorized)
+			return
+		}
+
+		// If API_SECRET is set, validate HMAC signature
+		if apiSecret != "" {
+			if err := validateHMACSignature(r, apiSecret); err != nil {
+				log.Printf("HMAC validation failed from %s: %v", r.RemoteAddr, err)
+				http.Error(w, fmt.Sprintf("Unauthorized: %v", err), http.StatusUnauthorized)
+				return
+			}
+		}
+
+		// Authentication successful
+		next(w, r)
+	}
+}
+
+// validateHMACSignature verifies the HMAC signature of the request
+func validateHMACSignature(r *http.Request, secret string) error {
+	// Get signature from header
+	providedSig := r.Header.Get("X-Signature")
+	if providedSig == "" {
+		return fmt.Errorf("missing X-Signature header")
+	}
+
+	// Get timestamp from header
+	timestamp := r.Header.Get("X-Timestamp")
+	if timestamp == "" {
+		return fmt.Errorf("missing X-Timestamp header")
+	}
+
+	// Verify timestamp is recent (within 5 minutes) to prevent replay attacks
+	ts, err := strconv.ParseInt(timestamp, 10, 64)
+	if err != nil {
+		return fmt.Errorf("invalid timestamp format")
+	}
+
+	now := time.Now().Unix()
+	if now-ts > 300 || ts-now > 60 {
+		return fmt.Errorf("timestamp too old or in future (possible replay attack)")
+	}
+
+	// Read body for signing
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return fmt.Errorf("failed to read request body")
+	}
+	// Restore body for handler to read
+	r.Body = io.NopCloser(strings.NewReader(string(body)))
+
+	// Compute expected signature: HMAC-SHA256(timestamp + method + path + body)
+	message := fmt.Sprintf("%s.%s.%s.%s", timestamp, r.Method, r.URL.Path, string(body))
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(message))
+	expectedSig := hex.EncodeToString(mac.Sum(nil))
+
+	// Constant-time comparison
+	if subtle.ConstantTimeCompare([]byte(providedSig), []byte(expectedSig)) != 1 {
+		return fmt.Errorf("invalid signature")
+	}
+
+	return nil
 }
 
 // healthHandler returns a simple health check response
@@ -335,4 +445,3 @@ func compileToPDF(typstContent string, tmpDir string) ([]byte, error) {
 
 	return pdfData, nil
 }
-

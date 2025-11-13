@@ -19,3 +19,6 @@ go.work
 
 # Temporary directories
 tmp/
+
+# Environment variables (contains secrets)
+.env
