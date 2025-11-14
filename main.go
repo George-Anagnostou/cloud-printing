@@ -286,6 +286,12 @@ func generateBatchTypstTemplate(req *PrintRequest, tmpDir string) (string, error
 		return "", fmt.Errorf("failed to read template: %w", err)
 	}
 
+	// Get birthday name from environment variable (defaults to "You")
+	birthdayName := os.Getenv("BIRTHDAY_NAME")
+	if birthdayName == "" {
+		birthdayName = "You"
+	}
+
 	var builder strings.Builder
 	builder.Write(baseTemplate)
 	builder.WriteString("\n\n// Generated cards\n")
@@ -351,15 +357,23 @@ func generateBatchTypstTemplate(req *PrintRequest, tmpDir string) (string, error
 			imagePathsTypst = fmt.Sprintf("(%s,)", strings.Join(pathsList, ", "))
 		}
 
+		// Format the date parameter (use formatted_date if available)
+		dateParam := "none"
+		if card.FormattedDate != "" {
+			dateParam = fmt.Sprintf(`"%s"`, escapeTypstString(card.FormattedDate))
+		}
+
 		builder.WriteString(fmt.Sprintf(`#birthday_card(
   name: "%s",
   photo_count: %d,
   message: [
 %s
   ],
-  image_paths: %s
+  image_paths: %s,
+  birthday_name: "%s",
+  formatted_date: %s
 )
-`, escapeTypstString(card.Note.Name), len(imagePaths), message, imagePathsTypst))
+`, escapeTypstString(card.Note.Name), len(imagePaths), message, imagePathsTypst, escapeTypstString(birthdayName), dateParam))
 	}
 
 	return builder.String(), nil
