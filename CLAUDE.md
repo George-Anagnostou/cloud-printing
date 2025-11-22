@@ -45,12 +45,15 @@ EOF
 - Body is read once, then restored via `io.NopCloser` for handler use
 - All comparisons use `subtle.ConstantTimeCompare` (timing attack protection)
 
-**Image Pipeline** (main.go:281-392):
-- Images fetched via `http.Get` during template generation (not during validation)
+**Image Pipeline** (main.go:281-442):
+- Images fetched with SSRF protection during template generation (not during validation)
+- URL validation: only http/https, blocks localhost/private/link-local IPs
+- HTTP client timeout: 30 seconds, redirects disabled for security
+- Size limit: 10MB max per image to prevent memory exhaustion
 - Saved as `card_{cardIndex}_image_{imgIndex}.{ext}` in temp dir
 - File extension determined from `mimeType` field (png/gif/webp) or defaults to jpg
 - Failed fetches log warning but continue (graceful degradation)
-- Base64 support is TODO (see main.go:391)
+- Base64 support is TODO (see main.go:440)
 
 **Typst Integration** (main.go:281-366, 424-447):
 - Base template (`templates/birthday_card_base.typ`) provides layout functions only
@@ -68,18 +71,19 @@ EOF
 ## Code Organization
 
 All logic in `main.go`:
-- Lines 1-21: Imports and package
-- Lines 23-60: Type definitions (PrintRequest with birthdayName, CloudPrintCardData, ImageData, CloudPrintMetadata)
-- Lines 62-98: Server initialization and startup
-- Lines 100-180: Authentication (middleware + HMAC validation)
-- Lines 182-194: Health check handler
-- Lines 196-257: Main print handler
-- Lines 259-279: Request validation
-- Lines 281-380: Typst template generation (includes image fetching, uses req.BirthdayName)
-- Lines 382-406: Image fetching
-- Lines 408-428: Markdown to Typst conversion
-- Lines 430-435: String escaping for Typst
-- Lines 437-461: PDF compilation
+- Lines 1-23: Imports and package
+- Lines 25-30: Constants (max image size, HTTP timeout)
+- Lines 32-69: Type definitions (PrintRequest with birthdayName, CloudPrintCardData, ImageData, CloudPrintMetadata)
+- Lines 71-107: Server initialization and startup
+- Lines 109-189: Authentication (middleware + HMAC validation)
+- Lines 191-203: Health check handler
+- Lines 205-266: Main print handler
+- Lines 268-288: Request validation
+- Lines 290-390: Typst template generation (includes image fetching, uses req.BirthdayName)
+- Lines 392-487: Image fetching with SSRF protection (validateImageURL helper)
+- Lines 489-509: Markdown to Typst conversion
+- Lines 511-516: String escaping for Typst
+- Lines 518-542: PDF compilation
 
 Typst template in `templates/birthday_card_base.typ`:
 - Lines 1-105: `create_photo_group_with_images()` - layouts for 1-5 real images
@@ -98,9 +102,13 @@ Typst template in `templates/birthday_card_base.typ`:
 - String escaping only handles quotes: `"` → `\"` (line 419) - markup goes in content blocks
 
 **When modifying image handling:**
-- Extension detection is inline (lines 312-320) - no helper function
-- Max 5 images enforced in validation (line 274) AND template (line 299)
+- SSRF protection in `validateImageURL` blocks private/internal IPs (lines 444-487)
+- URL validation happens before fetch - only http/https allowed
+- Redirects are blocked for security (lines 416-419)
+- Extension detection is inline (lines 321-329) - no helper function
+- Max 5 images enforced in validation (line 283) AND template (line 308)
 - Image indices are zero-based in filenames but one-based in logs
+- 10MB size limit per image enforced (lines 426-435)
 
 **When testing:**
 - Must have Typst CLI in PATH or compilation silently fails

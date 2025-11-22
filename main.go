@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,6 +20,13 @@ import (
 	"time"
 
 	"github.com/joho/godotenv"
+)
+
+const (
+	// Maximum image size: 10MB
+	maxImageSize = 10 * 1024 * 1024
+	// HTTP client timeout for image fetching
+	imageHTTPTimeout = 30 * time.Second
 )
 
 // PrintRequest represents the incoming batch print request from the webapp
@@ -381,22 +390,48 @@ func generateBatchTypstTemplate(req *PrintRequest, tmpDir string) (string, error
 }
 
 // fetchImage downloads an image from a URL and returns the data
+// Includes SSRF protection: validates URLs and blocks private/internal IPs
 func fetchImage(imageData ImageData) ([]byte, error) {
 	if imageData.Type == "url" {
-		// Fetch image from URL
-		resp, err := http.Get(imageData.Source)
+		// Validate URL to prevent SSRF attacks
+		if err := validateImageURL(imageData.Source); err != nil {
+			return nil, fmt.Errorf("invalid image URL: %w", err)
+		}
+
+		// Create HTTP client with timeout and security settings
+		client := &http.Client{
+			Timeout: imageHTTPTimeout,
+			// Don't follow redirects to prevent redirect-based SSRF
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+
+		resp, err := client.Get(imageData.Source)
 		if err != nil {
 			return nil, fmt.Errorf("failed to fetch image: %w", err)
 		}
 		defer resp.Body.Close()
 
+		// Reject redirects for security
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			return nil, fmt.Errorf("redirects not allowed for security reasons (status %d)", resp.StatusCode)
+		}
+
 		if resp.StatusCode != http.StatusOK {
 			return nil, fmt.Errorf("failed to fetch image: status %d", resp.StatusCode)
 		}
 
-		data, err := io.ReadAll(resp.Body)
+		// Limit response size to prevent memory exhaustion
+		limitedReader := io.LimitReader(resp.Body, maxImageSize)
+		data, err := io.ReadAll(limitedReader)
 		if err != nil {
 			return nil, fmt.Errorf("failed to read image data: %w", err)
+		}
+
+		// Check if we hit the size limit
+		if len(data) >= maxImageSize {
+			return nil, fmt.Errorf("image too large (max %d bytes)", maxImageSize)
 		}
 
 		return data, nil
@@ -404,6 +439,51 @@ func fetchImage(imageData ImageData) ([]byte, error) {
 
 	// TODO: Handle base64 images
 	return nil, fmt.Errorf("unsupported image type: %s", imageData.Type)
+}
+
+// validateImageURL validates that a URL is safe to fetch (SSRF protection)
+func validateImageURL(urlStr string) error {
+	// Parse URL
+	parsedURL, err := url.Parse(urlStr)
+	if err != nil {
+		return fmt.Errorf("invalid URL format: %w", err)
+	}
+
+	// Only allow http and https schemes
+	if parsedURL.Scheme != "http" && parsedURL.Scheme != "https" {
+		return fmt.Errorf("only http and https schemes allowed, got: %s", parsedURL.Scheme)
+	}
+
+	// Extract hostname
+	host := parsedURL.Hostname()
+	if host == "" {
+		return fmt.Errorf("URL must have a host")
+	}
+
+	// Resolve hostname to IP addresses
+	ips, err := net.LookupIP(host)
+	if err != nil {
+		return fmt.Errorf("failed to resolve host: %w", err)
+	}
+
+	if len(ips) == 0 {
+		return fmt.Errorf("host did not resolve to any IP addresses")
+	}
+
+	// Check all resolved IPs - block private/internal addresses
+	for _, ip := range ips {
+		if ip.IsLoopback() {
+			return fmt.Errorf("access to loopback addresses not allowed: %s", ip.String())
+		}
+		if ip.IsPrivate() {
+			return fmt.Errorf("access to private IP addresses not allowed: %s", ip.String())
+		}
+		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+			return fmt.Errorf("access to link-local addresses not allowed: %s", ip.String())
+		}
+	}
+
+	return nil
 }
 
 // markdownToTypst converts markdown text to Typst markup
