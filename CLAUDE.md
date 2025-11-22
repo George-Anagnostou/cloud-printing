@@ -23,7 +23,7 @@ curl -X POST http://localhost:8080/api/print \
   -H "Content-Type: application/json" \
   -H "X-API-Key: $(grep API_KEY .env | cut -d= -f2)" \
   -d @- --output test.pdf << 'EOF'
-{"cards":[{"note":{"id":"test-1","name":"Test User","message":"Happy Birthday!","timestamp":1699564234567,"images":[]},"images":[],"formattedDate":"Nov 12, 2025"}],"metadata":{"requestId":"test-123","requestedAt":1699564500000,"totalCards":1,"environment":"development"}}
+{"birthdayName":"Jane","cards":[{"note":{"id":"test-1","name":"Test User","message":"Happy Birthday!","timestamp":1699564234567,"images":[]},"images":[],"formattedDate":"Nov 12, 2025"}],"metadata":{"requestId":"test-123","requestedAt":1699564500000,"totalCards":1,"environment":"development"}}
 EOF
 ```
 
@@ -69,22 +69,22 @@ EOF
 
 All logic in `main.go`:
 - Lines 1-21: Imports and package
-- Lines 23-59: Type definitions (PrintRequest, CloudPrintCardData, ImageData, CloudPrintMetadata)
-- Lines 61-97: Server initialization and startup
-- Lines 99-179: Authentication (middleware + HMAC validation)
-- Lines 181-193: Health check handler
-- Lines 195-256: Main print handler
-- Lines 258-278: Request validation
-- Lines 280-366: Typst template generation (includes image fetching)
-- Lines 368-392: Image fetching
-- Lines 394-414: Markdown to Typst conversion
-- Lines 416-421: String escaping for Typst
-- Lines 423-447: PDF compilation
+- Lines 23-60: Type definitions (PrintRequest with birthdayName, CloudPrintCardData, ImageData, CloudPrintMetadata)
+- Lines 62-98: Server initialization and startup
+- Lines 100-180: Authentication (middleware + HMAC validation)
+- Lines 182-194: Health check handler
+- Lines 196-257: Main print handler
+- Lines 259-279: Request validation
+- Lines 281-380: Typst template generation (includes image fetching, uses req.BirthdayName)
+- Lines 382-406: Image fetching
+- Lines 408-428: Markdown to Typst conversion
+- Lines 430-435: String escaping for Typst
+- Lines 437-461: PDF compilation
 
 Typst template in `templates/birthday_card_base.typ`:
 - Lines 1-105: `create_photo_group_with_images()` - layouts for 1-5 real images
 - Lines 107-210: `create_photo_group()` - placeholder version (not used in production)
-- Lines 212-274: `#birthday_card()` function - main template with parameters
+- Lines 212-333: `#birthday_card()` function - main template with parameters (name, message, image_paths, birthday_name, formatted_date)
 
 ## Critical Gotchas
 

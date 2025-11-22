@@ -33,6 +33,7 @@ Content-Type: application/json
 
 ```typescript
 {
+  "birthdayName": string,          // Optional: Recipient's name for "Happy Birthday {name}!" (defaults to "You")
   "cards": CloudPrintCardData[],
   "metadata": CloudPrintMetadata
 }
@@ -83,6 +84,7 @@ Request metadata:
 
 ```json
 {
+  "birthdayName": "Sarah",
   "cards": [
     {
       "note": {
@@ -336,6 +338,7 @@ function PrintButton() {
 curl -X POST http://localhost:8080/api/print \
   -H "Content-Type: application/json" \
   -d '{
+    "birthdayName": "Jane",
     "cards": [{
       "note": {
         "id": "test-1",
@@ -511,6 +514,7 @@ async function generatePDF(cards) {
 curl -X POST https://your-cloud-print-service.com/api/print \
   -H "Content-Type: application/json" \
   -d '{
+    "birthdayName": "Alex",
     "cards": [{
       "note": {
         "id": "test-1",

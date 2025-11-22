@@ -22,8 +22,9 @@ import (
 
 // PrintRequest represents the incoming batch print request from the webapp
 type PrintRequest struct {
-	Cards    []CloudPrintCardData `json:"cards"`
-	Metadata CloudPrintMetadata   `json:"metadata"`
+	Cards        []CloudPrintCardData `json:"cards"`
+	Metadata     CloudPrintMetadata   `json:"metadata"`
+	BirthdayName string               `json:"birthdayName,omitempty"` // Recipient's name for "Happy Birthday {name}!"
 }
 
 // CloudPrintCardData represents a single card's data
@@ -286,8 +287,8 @@ func generateBatchTypstTemplate(req *PrintRequest, tmpDir string) (string, error
 		return "", fmt.Errorf("failed to read template: %w", err)
 	}
 
-	// Get birthday name from environment variable (defaults to "You")
-	birthdayName := os.Getenv("BIRTHDAY_NAME")
+	// Get birthday name from request (defaults to "You" if not provided)
+	birthdayName := req.BirthdayName
 	if birthdayName == "" {
 		birthdayName = "You"
 	}
