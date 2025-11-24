@@ -215,60 +215,120 @@
 //   - photo_count: Number of photos to display (1-5)
 //   - message: Custom message text (optional, uses default if not provided)
 //   - image_paths: Array of image file paths (optional)
-#let birthday_card(name: "Friend", photo_count: 3, message: none, image_paths: none) = {
-  // Page setup with margins and page numbering
+//   - birthday_name: Recipient's name (for "Happy Birthday {name}!")
+//   - formatted_date: Date string for footer (e.g., "January 15, 2025")
+#let birthday_card(name: "Friend", photo_count: 3, message: none, image_paths: none, birthday_name: "You", formatted_date: none) = {
+  // Page setup - pure white background with compact margins
   set page(
     width: 5in,
     height: 7in,
-    margin: (left: 0.5in, right: 0.5in, top: 0.5in, bottom: 0.6in),
-    fill: rgb("#FFF5F7"),
-    footer: context [
-      #set text(size: 9pt, fill: rgb("#999999"))
-      #align(center)[Page #counter(page).display() of #counter(page).final().first()]
+    margin: 0.5in,
+    fill: white,
+  )
+
+  // Set default font to Open Sans (body text), 11pt, relaxed leading
+  set text(font: "Open Sans", size: 11pt, fill: rgb("#1f2937"))
+  set par(leading: 0.85em, justify: false)
+
+  // ===== HEADER SECTION =====
+  // Gradient background box with emoji, title, and byline
+  box(
+    width: 100%,
+    radius: 6pt,
+    fill: gradient.linear(
+      angle: 135deg,
+      (rgb("#fce7f3"), 0%),    // pink-50
+      (rgb("#e9d5ff"), 50%),   // purple-50
+      (rgb("#dbeafe"), 100%)   // blue-50
+    ),
+    inset: 8pt,
+    [
+      #set align(center)
+
+      // Emoji decoration
+      #text(size: 18pt, "🎉")
+      #v(4pt)
+
+      // Main title with gradient effect (using Playfair Display)
+      #text(
+        font: "Playfair Display",
+        size: 16pt,
+        weight: "bold",
+        fill: rgb("#ec4899"),  // pink-500 fallback
+        "Happy Birthday " + birthday_name + "!"
+      )
+      #v(3pt)
+
+      // Byline
+      #text(
+        font: "Open Sans",
+        size: 9pt,
+        fill: rgb("#4b5563"),  // gray-600
+        [From: #text(weight: "semibold", fill: rgb("#7c3aed"), name)]  // purple-700
+      )
     ]
   )
-  set text(font: "Arial", size: 11pt)
-  set par(leading: 0.65em, justify: false)
 
-  // Header - only on first page
-  place(
-    top + center,
-    dy: -0.5in,
-    box(
-      width: 5in,
-      height: 1.2in,
-      fill: rgb("#FFB6D9"),
-      [#align(center + horizon, text(size: 28pt, weight: "bold", fill: white, "Happy Birthday!"))]
-    )
-  )
+  v(10pt)
 
-  v(0.9in)
-
-  // Message
+  // ===== BODY SECTION =====
+  // Message content
   let message_text = if message == none {
     "Wishing you a day filled with joy and laughter!"
   } else {
     message
   }
 
-  text(size: 11pt, fill: rgb("#333333"), message_text)
+  text(size: 11pt, fill: rgb("#1f2937"), message_text)  // gray-800
 
-  v(1fr) // Push everything below to the bottom
+  v(10pt)
 
   // Photo layout - only show if images are provided
   if image_paths != none and image_paths.len() > 0 {
-    v(0.3in)
+    v(12pt)
     align(center)[
       #create_photo_group_with_images(image_paths)
     ]
-    v(0.4in)
+    v(10pt)
   }
 
-  // Signature with parameterized name
+  v(1fr) // Push footer to bottom
+
+  // ===== FOOTER SECTION =====
+  // Top border line
+  line(length: 100%, stroke: 1.5pt + rgb("#e5e7eb"))  // gray-200
+  v(8pt)
+
+  // Signature block (right-aligned)
   align(right, [
-    #text(size: 11pt, fill: rgb("#666666"), "With love,")
+    #set text(font: "Open Sans")
+
+    // "With love,"
+    #text(size: 9pt, style: "italic", fill: rgb("#4b5563"), "With love,")  // gray-600
     #linebreak()
-    #text(size: 12pt, weight: "bold", fill: rgb("#FF69B4"), name)
+
+    // Signature name with gradient effect
+    #text(
+      size: 13pt,
+      weight: "bold",
+      fill: rgb("#ec4899"),  // pink-500 fallback
+      name
+    )
+    #linebreak()
+
+    // Date (if provided)
+    #if formatted_date != none {
+      v(2pt)
+      text(size: 8pt, fill: rgb("#9ca3af"), formatted_date)  // gray-400
+      linebreak()
+    }
   ])
+
+  v(6pt)
+
+  // Decorative emoji row
+  align(center)[
+    #text(size: 13pt, fill: rgb("#ec4899").transparentize(40%), "💝  ✨  🎂")
+  ]
 }
 
