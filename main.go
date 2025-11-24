@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -27,7 +28,60 @@ const (
 	maxImageSize = 10 * 1024 * 1024
 	// HTTP client timeout for image fetching
 	imageHTTPTimeout = 30 * time.Second
+	// Maximum request body size: 10MB
+	maxRequestBodySize = 10 * 1024 * 1024
 )
+
+// safeDialContext wraps a dialer to validate IPs before connecting (prevents SSRF TOCTOU)
+func safeDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	// Extract IP from address (format is "ip:port")
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, fmt.Errorf("invalid address format: %w", err)
+	}
+
+	// Parse IP
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return nil, fmt.Errorf("invalid IP address: %s", host)
+	}
+
+	// Validate IP is not private/internal at connection time (prevents DNS rebinding)
+	if ip.IsLoopback() {
+		return nil, fmt.Errorf("connection to loopback address %s is forbidden", host)
+	}
+	if ip.IsPrivate() {
+		return nil, fmt.Errorf("connection to private IP address %s is forbidden", host)
+	}
+	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		return nil, fmt.Errorf("connection to link-local address %s is forbidden", host)
+	}
+
+	// Safe to dial - use standard dialer
+	dialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	return dialer.DialContext(ctx, network, addr)
+}
+
+// imageHTTPClient is a hardened HTTP client for fetching external images
+var imageHTTPClient = &http.Client{
+	Timeout: imageHTTPTimeout,
+	Transport: &http.Transport{
+		DialContext:           safeDialContext, // SSRF TOCTOU protection
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		MaxIdleConns:          10,
+		MaxConnsPerHost:       5,
+		IdleConnTimeout:       90 * time.Second,
+	},
+	// Disable redirects to prevent redirect-based SSRF
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
 
 // PrintRequest represents the incoming batch print request from the webapp
 type PrintRequest struct {
@@ -109,6 +163,9 @@ func main() {
 // authMiddleware validates API key and optionally HMAC signature
 func authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// Limit request body size to prevent DoS attacks
+		r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodySize)
+
 		apiKey := os.Getenv("API_KEY")
 		apiSecret := os.Getenv("API_SECRET")
 
@@ -398,16 +455,8 @@ func fetchImage(imageData ImageData) ([]byte, error) {
 			return nil, fmt.Errorf("invalid image URL: %w", err)
 		}
 
-		// Create HTTP client with timeout and security settings
-		client := &http.Client{
-			Timeout: imageHTTPTimeout,
-			// Don't follow redirects to prevent redirect-based SSRF
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
-
-		resp, err := client.Get(imageData.Source)
+		// Use hardened HTTP client with SSRF TOCTOU protection
+		resp, err := imageHTTPClient.Get(imageData.Source)
 		if err != nil {
 			return nil, fmt.Errorf("failed to fetch image: %w", err)
 		}
@@ -510,13 +559,19 @@ func markdownToTypst(markdown string) string {
 
 // escapeTypstString escapes special characters for Typst strings
 func escapeTypstString(s string) string {
-	// Escape quotes in strings (used for name parameter)
+	// Escape backslashes FIRST, then quotes (order matters!)
+	// This prevents issues with names like "John\Smith" or "Test\"Quote"
+	s = strings.ReplaceAll(s, `\`, `\\`)
 	s = strings.ReplaceAll(s, `"`, `\"`)
 	return s
 }
 
 // compileToPDF compiles Typst content to PDF using the Typst CLI
 func compileToPDF(typstContent string, tmpDir string) ([]byte, error) {
+	// Create context with 60 second timeout to prevent hanging
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
 	// Write Typst content to temp file
 	typstFile := filepath.Join(tmpDir, "card.typ")
 	if err := os.WriteFile(typstFile, []byte(typstContent), 0644); err != nil {
@@ -525,9 +580,15 @@ func compileToPDF(typstContent string, tmpDir string) ([]byte, error) {
 
 	// Compile with Typst (working directory is tmpDir so images can be found)
 	pdfFile := filepath.Join(tmpDir, "card.pdf")
-	cmd := exec.Command("typst", "compile", typstFile, pdfFile)
+	cmd := exec.CommandContext(ctx, "typst", "compile", typstFile, pdfFile)
 	cmd.Dir = tmpDir // Set working directory so relative image paths work
 	output, err := cmd.CombinedOutput()
+
+	// Check if compilation timed out
+	if ctx.Err() == context.DeadlineExceeded {
+		return nil, fmt.Errorf("typst compilation timed out after 60 seconds")
+	}
+
 	if err != nil {
 		return nil, fmt.Errorf("typst compilation failed: %w, output: %s", err, string(output))
 	}
